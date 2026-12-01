@@ -457,3 +457,22 @@ Route::group(['prefix' => 'admin', 'middleware' => ['auth'], 'as' => 'admin.'], 
 
 });
 
+// =========================================================================
+// PORTAL WEB / PWA PRESENSI PKL KHUSUS IPHONE (iOS ONLY)
+// =========================================================================
+Route::get('/pkl-ios/manifest.webmanifest', [\App\Http\Controllers\PklWebController::class, 'manifest'])
+    ->name('pkl-ios.manifest');
+
+Route::prefix('pkl-ios')->middleware(['ios.only'])->name('pkl-ios.')->group(function () {
+    Route::get('/', [\App\Http\Controllers\PklWebController::class, 'entry'])->name('entry');
+    Route::get('/login', [\App\Http\Controllers\PklWebController::class, 'showLogin'])->name('login');
+    Route::post('/login', [\App\Http\Controllers\PklWebController::class, 'authenticate'])->name('authenticate');
+    Route::post('/logout', [\App\Http\Controllers\PklWebController::class, 'logout'])->name('logout');
+    Route::get('/presensi', [\App\Http\Controllers\PklWebController::class, 'presensi'])->name('presensi');
+    Route::get('/status', [\App\Http\Controllers\PklWebController::class, 'status'])->name('status');
+    Route::post('/presensi', [\App\Http\Controllers\PklWebController::class, 'storePresensi'])->name('presensi.store');
+    Route::post('/izin', [\App\Http\Controllers\PklWebController::class, 'storeIzin'])->name('izin.store');
+    Route::get('/riwayat', [\App\Http\Controllers\PklWebController::class, 'riwayat'])->name('riwayat');
+});
+
+
