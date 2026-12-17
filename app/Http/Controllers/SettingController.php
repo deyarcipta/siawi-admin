@@ -275,12 +275,10 @@ class SettingController extends Controller
                     $setting->kop_surat = null;
                 }
 
-                // Update settingDasar
+                // Update settingDasar (tahun_ajaran & semester_aktif dikelola terpusat di PeriodeAkademikController)
                 $setting->update([
                     'nama_app' => $request->nama_app,
                     'nama_sekolah' => $request->nama_sekolah,
-                    'tahun_ajaran' => $request->input('tahun_ajaran', $setting->tahun_ajaran ?? '2026/2027'),
-                    'semester_aktif' => $request->input('semester_aktif', $setting->semester_aktif ?? 'Ganjil'),
                     'nama_kepsek' => $request->nama_kepsek,
                     'nip_kepsek' => $request->nip_kepsek,
                     'alamat' => $request->alamat,

@@ -838,6 +838,14 @@
           </a>
         </li>
 
+        <!-- Ganti Semester & Arsip Periode -->
+        <li class="nav-item">
+          <a href="/admin/periode-akademik" class="nav-link {{ Request::is('admin/periode-akademik*') ? 'active' : '' }}">
+            <i class="nav-icon fas fa-calendar-alt"></i>
+            <p>Ganti Semester &amp; Arsip</p>
+          </a>
+        </li>
+
         <!-- Backup & Restore Database -->
         <li class="nav-item">
           <a href="/admin/backup" class="nav-link {{ Request::is('admin/backup*') ? 'active' : '' }}">

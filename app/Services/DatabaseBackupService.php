@@ -72,47 +72,76 @@ class DatabaseBackupService
             throw new \Exception('Ekstensi PHP ZipArchive tidak aktif pada server.');
         }
 
+        @set_time_limit(0);
+        @ini_set('memory_limit', '512M');
+
         $tempSqlFile = $this->backupDir . DIRECTORY_SEPARATOR . "temp_db_{$timestamp}.sql";
         $zipFilename = "backup_siawi_full_{$timestamp}.zip";
         $zipPath = $this->backupDir . DIRECTORY_SEPARATOR . $zipFilename;
 
-        // 1. Buat dump database sementara
-        $this->dumpDatabaseToSqlFile($tempSqlFile);
+        $noCompressExts = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'mp4', 'mov', 'avi', 'pdf', 'zip', 'gz'];
 
-        // 2. Buat file ZIP
-        $zip = new ZipArchive();
-        if ($zip->open($zipPath, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
-            File::delete($tempSqlFile);
-            throw new \Exception("Gagal menginisialisasi file ZIP pada: {$zipPath}");
-        }
+        try {
+            // 1. Buat dump database sementara
+            $this->dumpDatabaseToSqlFile($tempSqlFile);
 
-        // 3. Masukkan database.sql ke dalam ZIP
-        $zip->addFile($tempSqlFile, 'database.sql');
+            // 2. Buat file ZIP
+            $zip = new ZipArchive();
+            if ($zip->open($zipPath, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
+                throw new \Exception("Gagal menginisialisasi file ZIP pada: {$zipPath}");
+            }
 
-        // 4. Masukkan seluruh file di storage/app/public ke dalam folder storage/ di dalam ZIP
-        $publicStoragePath = storage_path('app/public');
-        if (File::exists($publicStoragePath)) {
-            $files = new RecursiveIteratorIterator(
-                new RecursiveDirectoryIterator($publicStoragePath, RecursiveDirectoryIterator::SKIP_DOTS),
-                RecursiveIteratorIterator::LEAVES_ONLY
-            );
+            // 3. Masukkan database.sql ke dalam ZIP
+            $zip->addFile($tempSqlFile, 'database.sql');
 
-            foreach ($files as $file) {
-                if (!$file->isDir()) {
-                    $realPath = $file->getRealPath();
-                    $relativePath = 'storage/' . substr($realPath, strlen($publicStoragePath) + 1);
-                    // Normalisasi pemisah direktori untuk kompatibilitas ZIP
-                    $relativePath = str_replace('\\', '/', $relativePath);
-                    $zip->addFile($realPath, $relativePath);
+            // 4. Masukkan file di storage/app/public dengan flush per 200 file agar tidak menabrak limit file descriptor Linux
+            $publicStoragePath = storage_path('app/public');
+            if (File::exists($publicStoragePath)) {
+                $files = new RecursiveIteratorIterator(
+                    new RecursiveDirectoryIterator($publicStoragePath, RecursiveDirectoryIterator::SKIP_DOTS),
+                    RecursiveIteratorIterator::LEAVES_ONLY
+                );
+
+                $batchCounter = 0;
+                foreach ($files as $file) {
+                    if (!$file->isDir()) {
+                        $realPath = $file->getRealPath();
+                        if (!$realPath || !is_readable($realPath)) {
+                            continue;
+                        }
+                        $relativePath = 'storage/' . substr($realPath, strlen($publicStoragePath) + 1);
+                        $relativePath = str_replace('\\', '/', $relativePath);
+
+                        $zip->addFile($realPath, $relativePath);
+
+                        $ext = strtolower(pathinfo($realPath, PATHINFO_EXTENSION));
+                        if (in_array($ext, $noCompressExts, true) && method_exists($zip, 'setCompressionName')) {
+                            $zip->setCompressionName($relativePath, ZipArchive::CM_STORE);
+                        }
+
+                        $batchCounter++;
+                        if ($batchCounter >= 200) {
+                            $zip->close();
+                            if ($zip->open($zipPath) !== true) {
+                                throw new \Exception("Gagal membuka ulang file ZIP pada batch kompresi.");
+                            }
+                            $batchCounter = 0;
+                        }
+                    }
                 }
             }
-        }
 
-        $zip->close();
-
-        // 5. Hapus file dump SQL sementara
-        if (File::exists($tempSqlFile)) {
-            File::delete($tempSqlFile);
+            $zip->close();
+        } catch (\Throwable $e) {
+            if (File::exists($zipPath)) {
+                File::delete($zipPath);
+            }
+            throw $e;
+        } finally {
+            // 5. Selalu hapus file dump SQL sementara
+            if (File::exists($tempSqlFile)) {
+                File::delete($tempSqlFile);
+            }
         }
 
         $sizeBytes = filesize($zipPath);
@@ -324,6 +353,9 @@ class DatabaseBackupService
 
         foreach ($files as $file) {
             $filename = basename($file);
+            if (str_starts_with($filename, 'temp_db_')) {
+                continue;
+            }
             $ext = strtolower(pathinfo($file, PATHINFO_EXTENSION));
             $size = filesize($file);
             $mtime = filemtime($file);

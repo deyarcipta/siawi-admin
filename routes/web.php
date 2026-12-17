@@ -453,6 +453,13 @@ Route::group(['prefix' => 'admin', 'middleware' => ['auth'], 'as' => 'admin.'], 
         Route::post('/backup/restore', [BackupController::class, 'restore'])->name('backup.restore');
         Route::post('/backup/restore-file/{filename}', [BackupController::class, 'restoreExisting'])->name('backup.restoreExisting');
         Route::delete('/backup/{filename}', [BackupController::class, 'destroy'])->name('backup.destroy');
+
+        // Manajemen Periode Akademik, Ganti Semester & Arsip Non-Destruktif
+        Route::get('/periode-akademik', [\App\Http\Controllers\PeriodeAkademikController::class, 'index'])->name('periode-akademik.index');
+        Route::post('/periode-akademik/ganti-semester', [\App\Http\Controllers\PeriodeAkademikController::class, 'gantiSemester'])->name('periode-akademik.ganti-semester');
+        Route::get('/periode-akademik/{id_periode}/arsip', [\App\Http\Controllers\PeriodeAkademikController::class, 'arsip'])->name('periode-akademik.arsip');
+        Route::post('/periode-akademik/{id_periode}/pulihkan', [\App\Http\Controllers\PeriodeAkademikController::class, 'pulihkan'])->name('periode-akademik.pulihkan');
+        Route::post('/periode-akademik/{id_periode}/arsipkan-kembali', [\App\Http\Controllers\PeriodeAkademikController::class, 'arsipkanKembali'])->name('periode-akademik.arsipkan-kembali');
     });
 
 });

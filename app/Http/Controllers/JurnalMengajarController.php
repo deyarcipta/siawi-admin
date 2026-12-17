@@ -110,7 +110,8 @@ class JurnalMengajarController extends Controller
 
         $fotoPath = null;
         if ($request->hasFile('foto_kelas')) {
-            $fotoPath = $request->file('foto_kelas')->store('foto_kelas', 'public');
+            $fotoPath = app(\App\Services\ImageCompressionService::class)
+                ->compressAndStore($request->file('foto_kelas'), 'foto_kelas');
         }
         
         JurnalMengajar::create([
@@ -167,8 +168,9 @@ class JurnalMengajarController extends Controller
             if ($jurnal->foto_kelas && file_exists(storage_path('app/public/' . $jurnal->foto_kelas))) {
                 unlink(storage_path('app/public/' . $jurnal->foto_kelas));
             }
-            // Simpan foto baru
-            $fotoPath = $request->file('foto_kelas')->store('foto_kelas', 'public');
+            // Simpan foto baru dengan kompresi otomatis
+            $fotoPath = app(\App\Services\ImageCompressionService::class)
+                ->compressAndStore($request->file('foto_kelas'), 'foto_kelas');
             $jurnal->foto_kelas = $fotoPath;
         }
 
