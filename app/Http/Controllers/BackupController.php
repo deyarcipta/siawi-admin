@@ -23,18 +23,44 @@ class BackupController extends Controller
     }
 
     /**
+     * Ambil status progres proses backup / restore secara real-time.
+     */
+    public function progress(string $jobId, DatabaseBackupService $backupService)
+    {
+        return response()->json($backupService->getProgress($jobId));
+    }
+
+    /**
      * Buat backup database (.sql) atau backup lengkap (.zip).
      */
     public function create(Request $request, DatabaseBackupService $backupService)
     {
         $type = $request->input('type', 'database');
+        $jobId = $request->input('job_id');
+        $backupService->setProgressJobId($jobId);
+
+        // Lepas session lock agar polling progress dari browser bisa langsung direspons
+        if ($request->hasSession()) {
+            $request->session()->save();
+        }
 
         try {
             $result = $backupService->createBackup($type);
             $typeText = $result['is_full'] ? 'Lengkap (Database + File Storage)' : 'Database';
-            return redirect()->back()->with('success', "Backup {$typeText} berhasil dibuat: {$result['filename']} ({$result['size']}).");
-        } catch (\Exception $e) {
-            return redirect()->back()->with('failed', 'Gagal membuat backup: ' . $e->getMessage());
+            $message = "Backup {$typeText} berhasil dibuat: {$result['filename']} ({$result['size']}).";
+
+            if ($request->expectsJson()) {
+                return response()->json(['success' => true, 'message' => $message, 'data' => $result]);
+            }
+            return redirect()->back()->with('success', $message);
+        } catch (\Throwable $e) {
+            $backupService->writeProgress(100, 'Gagal: ' . $e->getMessage(), 'error');
+            $message = 'Gagal membuat backup: ' . $e->getMessage();
+
+            if ($request->expectsJson()) {
+                return response()->json(['success' => false, 'message' => $message], 500);
+            }
+            return redirect()->back()->with('failed', $message);
         }
     }
 
@@ -64,17 +90,29 @@ class BackupController extends Controller
     public function restore(Request $request, DatabaseBackupService $backupService)
     {
         $request->validate([
-            'backup_file' => 'required|file|max:204800', // Maksimal 200MB
+            'backup_file' => 'required|file|max:2097152', // Maksimal 2 GB
         ], [
             'backup_file.required' => 'Silakan pilih file backup (.sql atau .zip) terlebih dahulu.',
-            'backup_file.max' => 'Ukuran file backup tidak boleh melebihi 200 MB.',
+            'backup_file.max' => 'Ukuran file backup tidak boleh melebihi 2 GB.',
         ]);
 
         $file = $request->file('backup_file');
         $extension = strtolower($file->getClientOriginalExtension());
 
         if ($extension !== 'sql' && $extension !== 'zip' && $extension !== 'txt') {
-            return redirect()->back()->with('failed', 'Format file tidak didukung. Harap unggah file berekstensi .sql atau .zip.');
+            $msg = 'Format file tidak didukung. Harap unggah file berekstensi .sql atau .zip.';
+            if ($request->expectsJson()) {
+                return response()->json(['success' => false, 'message' => $msg], 422);
+            }
+            return redirect()->back()->with('failed', $msg);
+        }
+
+        $jobId = $request->input('job_id');
+        $backupService->setProgressJobId($jobId);
+        $backupService->writeProgress(8, 'Berkas diterima server, memulai proses pemulihan...');
+
+        if ($request->hasSession()) {
+            $request->session()->save();
         }
 
         $tempFilename = 'upload_restore_' . uniqid() . '.' . $extension;
@@ -83,9 +121,18 @@ class BackupController extends Controller
 
         try {
             $backupService->restoreBackup($tempPath);
-            return redirect()->back()->with('success', 'Sistem berhasil dipulihkan dari berkas cadangan yang diunggah. Database dan berkas storage telah disinkronkan.');
-        } catch (\Exception $e) {
-            return redirect()->back()->with('failed', 'Gagal memulihkan data: ' . $e->getMessage());
+            $msg = 'Sistem berhasil dipulihkan dari berkas cadangan yang diunggah. Database dan berkas storage telah disinkronkan.';
+            if ($request->expectsJson()) {
+                return response()->json(['success' => true, 'message' => $msg]);
+            }
+            return redirect()->back()->with('success', $msg);
+        } catch (\Throwable $e) {
+            $backupService->writeProgress(100, 'Gagal: ' . $e->getMessage(), 'error');
+            $msg = 'Gagal memulihkan data: ' . $e->getMessage();
+            if ($request->expectsJson()) {
+                return response()->json(['success' => false, 'message' => $msg], 500);
+            }
+            return redirect()->back()->with('failed', $msg);
         } finally {
             if (file_exists($tempPath)) {
                 @unlink($tempPath);
@@ -96,16 +143,32 @@ class BackupController extends Controller
     /**
      * Pulihkan database dari arsip backup lokal yang tersimpan di server (.sql atau .zip).
      */
-    public function restoreExisting(string $filename, DatabaseBackupService $backupService)
+    public function restoreExisting(Request $request, string $filename, DatabaseBackupService $backupService)
     {
         $cleanFilename = basename($filename);
         $filePath = storage_path('app/backups/' . $cleanFilename);
+        $jobId = $request->input('job_id');
+        $backupService->setProgressJobId($jobId);
+        $backupService->writeProgress(5, "Menyiapkan pemulihan dari {$cleanFilename}...");
+
+        if ($request->hasSession()) {
+            $request->session()->save();
+        }
 
         try {
             $backupService->restoreBackup($filePath);
-            return redirect()->back()->with('success', "Sistem berhasil dipulihkan ke titik snapshot {$cleanFilename}. Seluruh data telah diperbarui.");
-        } catch (\Exception $e) {
-            return redirect()->back()->with('failed', 'Gagal memulihkan data: ' . $e->getMessage());
+            $msg = "Sistem berhasil dipulihkan ke titik snapshot {$cleanFilename}. Seluruh data telah diperbarui.";
+            if ($request->expectsJson()) {
+                return response()->json(['success' => true, 'message' => $msg]);
+            }
+            return redirect()->back()->with('success', $msg);
+        } catch (\Throwable $e) {
+            $backupService->writeProgress(100, 'Gagal: ' . $e->getMessage(), 'error');
+            $msg = 'Gagal memulihkan data: ' . $e->getMessage();
+            if ($request->expectsJson()) {
+                return response()->json(['success' => false, 'message' => $msg], 500);
+            }
+            return redirect()->back()->with('failed', $msg);
         }
     }
 

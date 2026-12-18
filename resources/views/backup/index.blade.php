@@ -66,7 +66,7 @@
                         <div class="mt-auto pt-2">
                             <div class="row">
                                 <div class="col-sm-6 mb-2 mb-sm-0">
-                                    <form action="{{ route('admin.backup.create') }}" method="POST">
+                                    <form id="formBackupDatabase" action="{{ route('admin.backup.create') }}" method="POST" onsubmit="event.preventDefault(); startBackupJob('database');">
                                         @csrf
                                         <input type="hidden" name="type" value="database">
                                         <button type="submit" class="btn btn-primary btn-block font-weight-bold py-2 shadow-sm" style="border-radius: 8px;">
@@ -75,7 +75,7 @@
                                     </form>
                                 </div>
                                 <div class="col-sm-6">
-                                    <form action="{{ route('admin.backup.create') }}" method="POST">
+                                    <form id="formBackupFull" action="{{ route('admin.backup.create') }}" method="POST" onsubmit="event.preventDefault(); startBackupJob('full');">
                                         @csrf
                                         <input type="hidden" name="type" value="full">
                                         <button type="submit" class="btn btn-success btn-block font-weight-bold py-2 shadow-sm" style="border-radius: 8px;">
@@ -270,6 +270,192 @@
         document.getElementById('backup_file_label').innerText = fileName;
     });
 
+    // Helper format durasi & ukuran file
+    function formatElapsed(sec) {
+        var m = String(Math.floor(sec / 60)).padStart(2, '0');
+        var s = String(sec % 60).padStart(2, '0');
+        return m + ':' + s;
+    }
+
+    function formatBytesMb(bytes) {
+        return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+    }
+
+    // Popup Progres Real-Time untuk Backup & Restore
+    function runBackupJobWithProgress(options) {
+        var jobId = 'job_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+        options.formData.append('job_id', jobId);
+
+        var startTime = Date.now();
+        var timerInterval = null;
+        var pollInterval = null;
+        var uploadFinished = !options.isUpload;
+        var lastServerPct = 0;
+
+        function updateUi(pct, statusText) {
+            var bar = document.getElementById('swal-prog-bar');
+            var pctEl = document.getElementById('swal-prog-pct');
+            var msgEl = document.getElementById('swal-prog-msg');
+            if (bar) {
+                var clamped = Math.max(0, Math.min(100, Math.round(pct)));
+                bar.style.width = clamped + '%';
+                bar.setAttribute('aria-valuenow', clamped);
+            }
+            if (pctEl) {
+                pctEl.textContent = Math.max(0, Math.min(100, Math.round(pct))) + '%';
+            }
+            if (msgEl && statusText) {
+                msgEl.textContent = statusText;
+            }
+        }
+
+        function stopTrackers() {
+            if (timerInterval) {
+                clearInterval(timerInterval);
+                timerInterval = null;
+            }
+            if (pollInterval) {
+                clearInterval(pollInterval);
+                pollInterval = null;
+            }
+        }
+
+        Swal.fire({
+            title: options.title,
+            html:
+                '<div class="text-left mt-2">' +
+                    '<div class="d-flex justify-content-between align-items-center mb-1" style="font-size:0.88rem;">' +
+                        '<span id="swal-prog-msg" class="text-dark font-weight-bold">' + (options.initialMessage || 'Memulai proses...') + '</span>' +
+                        '<span id="swal-prog-pct" class="badge badge-primary px-2 py-1" style="font-variant-numeric: tabular-nums;">0%</span>' +
+                    '</div>' +
+                    '<div class="progress mb-2" style="height: 14px; border-radius: 8px; background: #e2e8f0;">' +
+                        '<div id="swal-prog-bar" class="progress-bar progress-bar-striped progress-bar-animated bg-primary" role="progressbar" style="width: 3%;" aria-valuenow="3" aria-valuemin="0" aria-valuemax="100"></div>' +
+                    '</div>' +
+                    '<div class="d-flex justify-content-between text-muted" style="font-size:0.8rem;">' +
+                        '<span>Mohon jangan menutup halaman ini</span>' +
+                        '<span>Waktu berjalan: <strong id="swal-prog-timer" style="font-variant-numeric: tabular-nums;">00:00</strong></span>' +
+                    '</div>' +
+                '</div>',
+            allowOutsideClick: false,
+            allowEscapeKey: false,
+            showConfirmButton: false
+        });
+
+        timerInterval = setInterval(function () {
+            var elapsed = Math.floor((Date.now() - startTime) / 1000);
+            var tEl = document.getElementById('swal-prog-timer');
+            if (tEl) {
+                tEl.textContent = formatElapsed(elapsed);
+            }
+        }, 1000);
+
+        var progressBaseUrl = @json(url('/admin/backup/progress'));
+        pollInterval = setInterval(function () {
+            if (!uploadFinished) {
+                return;
+            }
+            fetch(progressBaseUrl + '/' + encodeURIComponent(jobId), {
+                headers: { 'Accept': 'application/json' },
+                cache: 'no-store'
+            })
+            .then(function (r) { return r.ok ? r.json() : null; })
+            .then(function (data) {
+                if (!data || typeof data.percent === 'undefined') return;
+                var displayPct = options.isUpload
+                    ? Math.round(30 + (data.percent * 0.7))
+                    : data.percent;
+                if (displayPct >= lastServerPct) {
+                    lastServerPct = displayPct;
+                    updateUi(displayPct, data.message || 'Memproses di server...');
+                }
+            })
+            .catch(function () {});
+        }, 900);
+
+        var xhr = new XMLHttpRequest();
+        xhr.open('POST', options.url, true);
+        xhr.setRequestHeader('Accept', 'application/json');
+        xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+
+        if (options.isUpload && xhr.upload) {
+            xhr.upload.onprogress = function (e) {
+                if (e.lengthComputable && e.total > 0) {
+                    var upPct = Math.round((e.loaded / e.total) * 100);
+                    // Upload menempati porsi 0% - 30%, sisanya 30% - 100% proses server
+                    var combined = Math.round(upPct * 0.3);
+                    updateUi(combined, 'Mengunggah berkas: ' + upPct + '% (' + formatBytesMb(e.loaded) + ' / ' + formatBytesMb(e.total) + ')');
+                    if (e.loaded >= e.total) {
+                        uploadFinished = true;
+                        updateUi(32, 'Berkas selesai diunggah, memproses pemulihan di server...');
+                    }
+                }
+            };
+            xhr.upload.onload = function () {
+                uploadFinished = true;
+                updateUi(32, 'Berkas diterima server, mengeksekusi pemulihan...');
+            };
+        }
+
+        xhr.onload = function () {
+            stopTrackers();
+            var resp = null;
+            try {
+                resp = JSON.parse(xhr.responseText);
+            } catch (e) {}
+
+            if (xhr.status >= 200 && xhr.status < 300 && resp && resp.success) {
+                updateUi(100, 'Selesai!');
+                Swal.fire({
+                    icon: 'success',
+                    title: 'Berhasil!',
+                    text: resp.message || 'Proses selesai.',
+                    confirmButtonColor: '#1d72fe',
+                    confirmButtonText: 'Muat Ulang Halaman'
+                }).then(function () {
+                    window.location.reload();
+                });
+            } else {
+                var errMsg = (resp && resp.message)
+                    ? resp.message
+                    : (xhr.status === 413
+                        ? 'Ukuran file melebihi batas upload server (HTTP 413). Periksa batas upload_max_filesize / post_max_size.'
+                        : 'Proses gagal dengan kode HTTP ' + xhr.status + '. Periksa log server untuk detailnya.');
+                Swal.fire({
+                    icon: 'error',
+                    title: 'Proses Gagal',
+                    text: errMsg,
+                    confirmButtonColor: '#ef4444'
+                });
+            }
+        };
+
+        xhr.onerror = function () {
+            stopTrackers();
+            Swal.fire({
+                icon: 'error',
+                title: 'Koneksi Terputus',
+                text: 'Koneksi ke server terputus saat proses berlangsung. Silakan cek log server atau coba lagi.',
+                confirmButtonColor: '#ef4444'
+            });
+        };
+
+        xhr.send(options.formData);
+    }
+
+    // Mulai Backup Database (.sql) atau Lengkap (.zip)
+    function startBackupJob(type) {
+        var form = document.getElementById(type === 'full' ? 'formBackupFull' : 'formBackupDatabase');
+        var fd = new FormData(form);
+        var title = type === 'full' ? 'Membuat Backup Lengkap (.zip)...' : 'Membuat Backup Database (.sql)...';
+        runBackupJobWithProgress({
+            title: title,
+            initialMessage: 'Memulai pencadangan database...',
+            url: form.action,
+            formData: fd,
+            isUpload: false
+        });
+    }
+
     // Konfirmasi Restore dari File Upload
     function confirmUploadRestore() {
         var fileInput = document.getElementById('backup_file');
@@ -301,16 +487,15 @@
             reverseButtons: true
         }).then((result) => {
             if (result.isConfirmed) {
-                Swal.fire({
-                    title: 'Memproses Pemulihan Data...',
-                    text: 'Sedang mengeksekusi restore database dan berkas storage. Mohon jangan menutup halaman...',
-                    allowOutsideClick: false,
-                    allowEscapeKey: false,
-                    didOpen: () => {
-                        Swal.showLoading();
-                    }
+                var form = document.getElementById('formUploadRestore');
+                var fd = new FormData(form);
+                runBackupJobWithProgress({
+                    title: 'Memulihkan Sistem...',
+                    initialMessage: 'Mengunggah berkas cadangan ke server...',
+                    url: form.action,
+                    formData: fd,
+                    isUpload: true
                 });
-                document.getElementById('formUploadRestore').submit();
             }
         });
     }
@@ -334,16 +519,15 @@
             reverseButtons: true
         }).then((result) => {
             if (result.isConfirmed) {
-                Swal.fire({
-                    title: 'Memulihkan Sistem...',
-                    text: 'Sedang mengeksekusi restore data dan membersihkan cache sistem...',
-                    allowOutsideClick: false,
-                    allowEscapeKey: false,
-                    didOpen: () => {
-                        Swal.showLoading();
-                    }
+                var form = document.getElementById('form-restore-' + md5Id);
+                var fd = new FormData(form);
+                runBackupJobWithProgress({
+                    title: 'Memulihkan Snapshot...',
+                    initialMessage: 'Menyiapkan pemulihan dari ' + filename + '...',
+                    url: form.action,
+                    formData: fd,
+                    isUpload: false
                 });
-                document.getElementById('form-restore-' + md5Id).submit();
             }
         });
     }

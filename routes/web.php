@@ -448,6 +448,7 @@ Route::group(['prefix' => 'admin', 'middleware' => ['auth'], 'as' => 'admin.'], 
 
         // Backup & Restore Database
         Route::get('/backup', [BackupController::class, 'index'])->name('backup.index');
+        Route::get('/backup/progress/{jobId}', [BackupController::class, 'progress'])->name('backup.progress');
         Route::post('/backup/create', [BackupController::class, 'create'])->name('backup.create');
         Route::get('/backup/download/{filename}', [BackupController::class, 'download'])->name('backup.download');
         Route::post('/backup/restore', [BackupController::class, 'restore'])->name('backup.restore');

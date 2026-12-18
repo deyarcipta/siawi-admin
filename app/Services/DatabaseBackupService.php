@@ -14,12 +14,67 @@ use RecursiveDirectoryIterator;
 class DatabaseBackupService
 {
     protected string $backupDir;
+    protected ?string $progressJobId = null;
 
     public function __construct()
     {
         $this->backupDir = storage_path('app/backups');
         if (!File::exists($this->backupDir)) {
             File::makeDirectory($this->backupDir, 0755, true);
+        }
+    }
+
+    public function setProgressJobId(?string $jobId): self
+    {
+        $clean = $jobId ? preg_replace('/[^a-zA-Z0-9_\-]/', '', $jobId) : '';
+        $this->progressJobId = $clean !== '' ? $clean : null;
+        return $this;
+    }
+
+    public function writeProgress(int $percent, string $message, string $status = 'running'): void
+    {
+        if (!$this->progressJobId) {
+            return;
+        }
+
+        $file = $this->backupDir . DIRECTORY_SEPARATOR . 'progress_' . $this->progressJobId . '.json';
+        $payload = json_encode([
+            'percent' => max(0, min(100, $percent)),
+            'message' => $message,
+            'status' => $status,
+            'updated_at' => time(),
+        ]);
+        @file_put_contents($file, $payload, LOCK_EX);
+    }
+
+    public function getProgress(string $jobId): array
+    {
+        $clean = preg_replace('/[^a-zA-Z0-9_\-]/', '', $jobId);
+        if ($clean === '') {
+            return ['percent' => 0, 'message' => 'Menunggu proses...', 'status' => 'pending'];
+        }
+
+        $file = $this->backupDir . DIRECTORY_SEPARATOR . 'progress_' . $clean . '.json';
+        if (!is_file($file)) {
+            return ['percent' => 5, 'message' => 'Menyiapkan proses di server...', 'status' => 'running'];
+        }
+
+        $data = json_decode((string) @file_get_contents($file), true);
+        if (!is_array($data)) {
+            return ['percent' => 5, 'message' => 'Memproses data...', 'status' => 'running'];
+        }
+
+        return $data;
+    }
+
+    public function clearProgress(): void
+    {
+        if (!$this->progressJobId) {
+            return;
+        }
+        $file = $this->backupDir . DIRECTORY_SEPARATOR . 'progress_' . $this->progressJobId . '.json';
+        if (is_file($file)) {
+            @unlink($file);
         }
     }
 
@@ -48,7 +103,9 @@ class DatabaseBackupService
         $filename = "backup_siawi_db_{$timestamp}.sql";
         $filePath = $this->backupDir . DIRECTORY_SEPARATOR . $filename;
 
-        $this->dumpDatabaseToSqlFile($filePath);
+        $this->writeProgress(5, 'Memulai pencadangan database MySQL...');
+        $this->dumpDatabaseToSqlFile($filePath, 10, 95);
+        $this->writeProgress(100, 'Backup database (.sql) selesai.', 'done');
 
         $sizeBytes = filesize($filePath);
 
@@ -83,9 +140,11 @@ class DatabaseBackupService
 
         try {
             // 1. Buat dump database sementara
-            $this->dumpDatabaseToSqlFile($tempSqlFile);
+            $this->writeProgress(5, 'Mencadangkan database MySQL...');
+            $this->dumpDatabaseToSqlFile($tempSqlFile, 10, 45);
 
             // 2. Buat file ZIP
+            $this->writeProgress(47, 'Menyiapkan arsip ZIP...');
             $zip = new ZipArchive();
             if ($zip->open($zipPath, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
                 throw new \Exception("Gagal menginisialisasi file ZIP pada: {$zipPath}");
@@ -97,41 +156,56 @@ class DatabaseBackupService
             // 4. Masukkan file di storage/app/public dengan flush per 200 file agar tidak menabrak limit file descriptor Linux
             $publicStoragePath = storage_path('app/public');
             if (File::exists($publicStoragePath)) {
-                $files = new RecursiveIteratorIterator(
+                $filePaths = [];
+                $iterator = new RecursiveIteratorIterator(
                     new RecursiveDirectoryIterator($publicStoragePath, RecursiveDirectoryIterator::SKIP_DOTS),
                     RecursiveIteratorIterator::LEAVES_ONLY
                 );
-
-                $batchCounter = 0;
-                foreach ($files as $file) {
+                foreach ($iterator as $file) {
                     if (!$file->isDir()) {
                         $realPath = $file->getRealPath();
-                        if (!$realPath || !is_readable($realPath)) {
-                            continue;
+                        if ($realPath && is_readable($realPath)) {
+                            $filePaths[] = $realPath;
                         }
-                        $relativePath = 'storage/' . substr($realPath, strlen($publicStoragePath) + 1);
-                        $relativePath = str_replace('\\', '/', $relativePath);
+                    }
+                }
 
-                        $zip->addFile($realPath, $relativePath);
+                $totalFiles = count($filePaths);
+                $processed = 0;
+                $batchCounter = 0;
+                $this->writeProgress(50, "Mengemas {$totalFiles} berkas storage...");
 
-                        $ext = strtolower(pathinfo($realPath, PATHINFO_EXTENSION));
-                        if (in_array($ext, $noCompressExts, true) && method_exists($zip, 'setCompressionName')) {
-                            $zip->setCompressionName($relativePath, ZipArchive::CM_STORE);
+                foreach ($filePaths as $realPath) {
+                    $relativePath = 'storage/' . substr($realPath, strlen($publicStoragePath) + 1);
+                    $relativePath = str_replace('\\', '/', $relativePath);
+
+                    $zip->addFile($realPath, $relativePath);
+
+                    $ext = strtolower(pathinfo($realPath, PATHINFO_EXTENSION));
+                    if (in_array($ext, $noCompressExts, true) && method_exists($zip, 'setCompressionName')) {
+                        $zip->setCompressionName($relativePath, ZipArchive::CM_STORE);
+                    }
+
+                    $processed++;
+                    $batchCounter++;
+                    if ($processed % 50 === 0 || $processed === $totalFiles) {
+                        $pct = $totalFiles > 0 ? (int) (50 + round(($processed / $totalFiles) * 45)) : 95;
+                        $this->writeProgress($pct, "Mengemas berkas storage ({$processed} / {$totalFiles} file)...");
+                    }
+
+                    if ($batchCounter >= 200) {
+                        $zip->close();
+                        if ($zip->open($zipPath) !== true) {
+                            throw new \Exception("Gagal membuka ulang file ZIP pada batch kompresi.");
                         }
-
-                        $batchCounter++;
-                        if ($batchCounter >= 200) {
-                            $zip->close();
-                            if ($zip->open($zipPath) !== true) {
-                                throw new \Exception("Gagal membuka ulang file ZIP pada batch kompresi.");
-                            }
-                            $batchCounter = 0;
-                        }
+                        $batchCounter = 0;
                     }
                 }
             }
 
+            $this->writeProgress(97, 'Menyelesaikan arsip ZIP...');
             $zip->close();
+            $this->writeProgress(100, 'Backup lengkap (.zip) selesai.', 'done');
         } catch (\Throwable $e) {
             if (File::exists($zipPath)) {
                 File::delete($zipPath);
@@ -160,7 +234,7 @@ class DatabaseBackupService
     /**
      * Helper untuk dump seluruh database ke file SQL.
      */
-    protected function dumpDatabaseToSqlFile(string $filePath): void
+    protected function dumpDatabaseToSqlFile(string $filePath, int $startPct = 10, int $endPct = 95): void
     {
         $databaseName = config('database.connections.mysql.database');
         $pdo = DB::connection()->getPdo();
@@ -186,7 +260,15 @@ class DatabaseBackupService
             $tables[] = $row[0];
         }
 
+        $totalTables = count($tables);
+        $tableIndex = 0;
+
         foreach ($tables as $table) {
+            $tableIndex++;
+            if ($totalTables > 0) {
+                $pct = (int) ($startPct + round(($tableIndex / $totalTables) * ($endPct - $startPct)));
+                $this->writeProgress($pct, "Mencadangkan tabel {$table} ({$tableIndex}/{$totalTables})...");
+            }
             fwrite($handle, "\n-- --------------------------------------------------------\n");
             fwrite($handle, "-- Struktur Tabel `{$table}`\n");
             fwrite($handle, "-- --------------------------------------------------------\n");
@@ -250,6 +332,9 @@ class DatabaseBackupService
             throw new \Exception("File backup tidak ditemukan: {$filePath}");
         }
 
+        @set_time_limit(0);
+        @ini_set('memory_limit', '512M');
+
         $ext = strtolower(pathinfo($filePath, PATHINFO_EXTENSION));
         $isZip = ($ext === 'zip');
 
@@ -268,33 +353,111 @@ class DatabaseBackupService
         if ($isZip) {
             $this->restoreFromZip($filePath);
         } else {
-            $this->restoreFromSql($filePath);
+            $this->writeProgress(10, 'Membaca file backup SQL...');
+            $this->restoreFromSql($filePath, 15, 92);
         }
 
         // Bersihkan cache aplikasi agar sinkron dengan database baru
+        $this->writeProgress(96, 'Membersihkan cache sistem...');
         Artisan::call('optimize:clear');
+        $this->writeProgress(100, 'Pemulihan sistem selesai.', 'done');
     }
 
     /**
-     * Restore database murni dari file SQL.
+     * Restore database murni dari file SQL secara streaming per statement (hemat RAM & jauh lebih cepat).
      */
-    protected function restoreFromSql(string $sqlFilePath): void
+    protected function restoreFromSql(string $sqlFilePath, int $startPct = 15, int $endPct = 90): void
     {
-        $sqlContent = File::get($sqlFilePath);
-        if (empty(trim($sqlContent))) {
+        if (!is_file($sqlFilePath) || filesize($sqlFilePath) === 0) {
             throw new \Exception("File backup SQL kosong atau tidak valid.");
         }
 
-        DB::statement('SET FOREIGN_KEY_CHECKS=0;');
+        $totalBytes = max(1, filesize($sqlFilePath));
+        $handle = fopen($sqlFilePath, 'rb');
+        if (!$handle) {
+            throw new \Exception("Gagal membaca file backup SQL: {$sqlFilePath}");
+        }
+
+        $pdo = DB::connection()->getPdo();
+        $pdo->exec('SET FOREIGN_KEY_CHECKS=0;');
+        $pdo->exec('SET UNIQUE_CHECKS=0;');
+        $pdo->exec('SET AUTOCOMMIT=0;');
         try {
-            DB::unprepared($sqlContent);
+            // Kompatibilitas MySQL 8.4+ saat restore dump dari MySQL 8.0 (Error 6125 non-unique FK)
+            $pdo->exec('SET SESSION restrict_fk_on_non_standard_key = OFF;');
+        } catch (\Throwable $ignore) {}
+
+        $buffer = '';
+        $inSingleQuote = false;
+        $statementCount = 0;
+
+        try {
+            while (($line = fgets($handle)) !== false) {
+                $trimmed = ltrim($line);
+
+                // Lewati baris komentar atau baris kosong saat di luar string
+                if (!$inSingleQuote && ($trimmed === '' || str_starts_with($trimmed, '--') || str_starts_with($trimmed, '#'))) {
+                    continue;
+                }
+
+                $buffer .= $line;
+
+                // Deteksi apakah kita masih di dalam kutip tunggal ('...')
+                $len = strlen($line);
+                for ($i = 0; $i < $len; $i++) {
+                    $ch = $line[$i];
+                    if ($ch === '\\' && $inSingleQuote) {
+                        $i++; // lewati karakter ter-escape
+                        continue;
+                    }
+                    if ($ch === "'") {
+                        $inSingleQuote = !$inSingleQuote;
+                    }
+                }
+
+                if (!$inSingleQuote && str_ends_with(rtrim($buffer), ';')) {
+                    $sql = trim($buffer);
+                    $buffer = '';
+                    if ($sql !== '' && $sql !== ';') {
+                        $pdo->exec($sql);
+                        $statementCount++;
+                        if ($statementCount % 25 === 0) {
+                            $pos = ftell($handle);
+                            $ratio = min(1, $pos / $totalBytes);
+                            $pct = (int) ($startPct + round($ratio * ($endPct - $startPct)));
+                            $sqlPct = (int) round($ratio * 100);
+                            $this->writeProgress($pct, "Memulihkan database ({$sqlPct}% SQL, {$statementCount} perintah)...");
+                        }
+                        if ($statementCount % 50 === 0) {
+                            $pdo->exec('COMMIT;');
+                        }
+                    }
+                }
+            }
+
+            $remaining = trim($buffer);
+            if ($remaining !== '' && $remaining !== ';') {
+                $pdo->exec($remaining);
+            }
+
+            $pdo->exec('COMMIT;');
+        } catch (\Throwable $e) {
+            try {
+                $pdo->exec('ROLLBACK;');
+            } catch (\Throwable $ignore) {}
+            throw $e;
         } finally {
-            DB::statement('SET FOREIGN_KEY_CHECKS=1;');
+            fclose($handle);
+            try {
+                $pdo->exec('SET AUTOCOMMIT=1;');
+                $pdo->exec('SET UNIQUE_CHECKS=1;');
+                $pdo->exec('SET FOREIGN_KEY_CHECKS=1;');
+            } catch (\Throwable $ignore) {}
         }
     }
 
     /**
-     * Restore dari file ZIP lengkap (Database SQL + File Storage).
+     * Restore dari file ZIP lengkap (Database SQL + File Storage) secara langsung tanpa salin ganda.
      */
     protected function restoreFromZip(string $zipFilePath): void
     {
@@ -307,34 +470,83 @@ class DatabaseBackupService
             throw new \Exception("Gagal membuka file arsip ZIP: {$zipFilePath}");
         }
 
-        $tempExtractDir = storage_path('app/backups/temp_restore_' . uniqid());
-        File::makeDirectory($tempExtractDir, 0755, true);
+        $tempSqlFile = $this->backupDir . DIRECTORY_SEPARATOR . 'temp_restore_db_' . uniqid() . '.sql';
 
         try {
-            $zip->extractTo($tempExtractDir);
-            $zip->close();
-
-            // 1. Eksekusi database.sql
-            $sqlFile = $tempExtractDir . DIRECTORY_SEPARATOR . 'database.sql';
-            if (File::exists($sqlFile)) {
-                $this->restoreFromSql($sqlFile);
-            } else {
+            // 1. Ekstrak & eksekusi database.sql secara streaming
+            $this->writeProgress(10, 'Membuka arsip ZIP & membaca database.sql...');
+            $sqlStream = $zip->getStream('database.sql');
+            if (!$sqlStream) {
                 throw new \Exception("File database.sql tidak ditemukan di dalam arsip ZIP.");
             }
 
-            // 2. Pulihkan file storage jika ada
-            $storageFolder = $tempExtractDir . DIRECTORY_SEPARATOR . 'storage';
-            if (File::isDirectory($storageFolder)) {
-                $targetPublicStorage = storage_path('app/public');
-                if (!File::exists($targetPublicStorage)) {
-                    File::makeDirectory($targetPublicStorage, 0755, true);
+            $outSql = fopen($tempSqlFile, 'wb');
+            if (!$outSql) {
+                fclose($sqlStream);
+                throw new \Exception("Gagal menyiapkan file SQL sementara untuk restore.");
+            }
+            stream_copy_to_stream($sqlStream, $outSql);
+            fclose($sqlStream);
+            fclose($outSql);
+
+            $this->writeProgress(15, 'Memulihkan database dari arsip ZIP...');
+            $this->restoreFromSql($tempSqlFile, 15, 55);
+
+            // 2. Ekstrak file storage/ langsung ke storage/app/public (tanpa salin 2 kali)
+            $targetPublicStorage = storage_path('app/public');
+            if (!File::exists($targetPublicStorage)) {
+                File::makeDirectory($targetPublicStorage, 0755, true);
+            }
+
+            $createdDirs = [];
+            $numFiles = $zip->numFiles;
+            $storageEntries = [];
+            for ($i = 0; $i < $numFiles; $i++) {
+                $entryName = $zip->getNameIndex($i);
+                if ($entryName && str_starts_with($entryName, 'storage/') && !str_ends_with($entryName, '/')) {
+                    $storageEntries[] = $entryName;
                 }
-                File::copyDirectory($storageFolder, $targetPublicStorage);
+            }
+
+            $totalStorage = count($storageEntries);
+            $restoredFiles = 0;
+            $this->writeProgress(58, "Memulihkan {$totalStorage} berkas storage...");
+
+            foreach ($storageEntries as $entryName) {
+                $relPath = substr($entryName, strlen('storage/'));
+                if ($relPath === '' || str_contains($relPath, '..')) {
+                    continue;
+                }
+
+                $destPath = $targetPublicStorage . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $relPath);
+                $destDir = dirname($destPath);
+                if (!isset($createdDirs[$destDir])) {
+                    if (!is_dir($destDir)) {
+                        @mkdir($destDir, 0755, true);
+                    }
+                    $createdDirs[$destDir] = true;
+                }
+
+                $entryStream = $zip->getStream($entryName);
+                if ($entryStream) {
+                    $destHandle = @fopen($destPath, 'wb');
+                    if ($destHandle) {
+                        stream_copy_to_stream($entryStream, $destHandle);
+                        fclose($destHandle);
+                    }
+                    fclose($entryStream);
+                }
+
+                $restoredFiles++;
+                if ($restoredFiles % 50 === 0 || $restoredFiles === $totalStorage) {
+                    $pct = $totalStorage > 0 ? (int) (58 + round(($restoredFiles / $totalStorage) * 36)) : 94;
+                    $this->writeProgress($pct, "Memulihkan berkas storage ({$restoredFiles} / {$totalStorage} file)...");
+                }
             }
         } finally {
-            // Bersihkan folder ekstraksi sementara
-            if (File::isDirectory($tempExtractDir)) {
-                File::deleteDirectory($tempExtractDir);
+            $zip->close();
+            if (File::exists($tempSqlFile)) {
+                File::delete($tempSqlFile);
             }
         }
     }
@@ -353,7 +565,7 @@ class DatabaseBackupService
 
         foreach ($files as $file) {
             $filename = basename($file);
-            if (str_starts_with($filename, 'temp_db_')) {
+            if (str_starts_with($filename, 'temp_db_') || str_starts_with($filename, 'temp_restore_')) {
                 continue;
             }
             $ext = strtolower(pathinfo($file, PATHINFO_EXTENSION));
